@@ -1,0 +1,185 @@
+name: Build a library
+# Builds one open source library's Storybook at an exact tag, with no secrets, for Rocket Launch Studio's design system
+# Lab (the import engine, RocketLaunchStudio/rls-design-system docs/plans/import-engine/README.md, section 4).
+#
+# Three jobs. `build` checks out the library at its tag, installs it and runs its own Storybook build: this is the only
+# job that runs the library's own build code. `check` never runs outside code: it reads the built files, refuses
+# anything unsafe to host, adds the Lab's storage shim and lists the items. `crawl` opens every story in a sandboxed
+# frame under the Lab's own content header and records what draws and what fails.
+#
+# Inputs reach steps only through `env:`, never inside a `run:` line, so a crafted name cannot become a command. The
+# repo holds no secrets and the workflow token has no permissions.
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "GitHub repo, owner/name"
+        required: true
+        type: string
+      ref:
+        description: "An exact release tag (never a branch)"
+        required: true
+        type: string
+      shelf:
+        description: "The shelf name in the Lab (lowercase letters, digits, hyphens)"
+        required: true
+        type: string
+      request:
+        description: "The caller's request id, echoed in the run name so it can find this run"
+        required: true
+        type: string
+
+run-name: "Build ${{ inputs.shelf }} at ${{ inputs.ref }} (${{ inputs.request }})"
+
+permissions: {}
+
+concurrency:
+  group: build-${{ inputs.request }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      out: ${{ steps.detect.outputs.out }}
+    steps:
+      - name: Check the inputs
+        env:
+          SOURCE: ${{ inputs.source }}
+          REF: ${{ inputs.ref }}
+          SHELF: ${{ inputs.shelf }}
+          REQUEST: ${{ inputs.request }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] || { echo "::error::source must be owner/name"; exit 1; }
+          [[ "$REF" =~ ^[A-Za-z0-9@][A-Za-z0-9@._/+-]{0,120}$ ]] || { echo "::error::ref is not a tag name"; exit 1; }
+          [[ "$SHELF" =~ ^[a-z0-9][a-z0-9-]{1,40}$ ]] || { echo "::error::shelf must be lowercase letters, digits and hyphens"; exit 1; }
+          [[ "$REQUEST" =~ ^[A-Za-z0-9-]{8,64}$ ]] || { echo "::error::request must be 8 to 64 letters, digits or hyphens"; exit 1; }
+          # A moving ref (a branch) is refused: only a tag pins what is built.
+          git ls-remote --exit-code --tags "https://github.com/$SOURCE.git" "refs/tags/$REF" > /dev/null || { echo "::error::$REF is not a tag of $SOURCE"; exit 1; }
+
+      - name: Check out the builder
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: builder
+          persist-credentials: false
+
+      - name: Check out the library at its tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.source }}
+          ref: refs/tags/${{ inputs.ref }}
+          path: src
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Read how the library builds
+        id: detect
+        run: node builder/builder/detect.mjs src >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ steps.detect.outputs.node }}
+
+      - name: Install
+        working-directory: src
+        env:
+          PM: ${{ steps.detect.outputs.pm }}
+          # Dependencies' install scripts stay blocked unless the library itself allows them by name (pnpm).
+          npm_config_strict_dep_builds: "true"
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+          STORYBOOK_DISABLE_TELEMETRY: "1"
+        run: |
+          set -euo pipefail
+          corepack enable
+          case "$PM" in
+            pnpm) pnpm install --frozen-lockfile ;;
+            yarn) yarn install --immutable ;;
+            npm) npm ci ;;
+            *) echo "::error::unknown package manager $PM"; exit 1 ;;
+          esac
+
+      - name: Build the Storybook
+        working-directory: src
+        env:
+          PM: ${{ steps.detect.outputs.pm }}
+          SCRIPT: ${{ steps.detect.outputs.script }}
+          STORYBOOK_DISABLE_TELEMETRY: "1"
+        run: |
+          set -euo pipefail
+          "$PM" run "$SCRIPT"
+
+      - name: Pack the output
+        env:
+          OUT: ${{ steps.detect.outputs.out }}
+        run: |
+          set -euo pipefail
+          test -f "src/$OUT/index.json" || test -f "src/$OUT/stories.json" || { echo "::error::no index.json in $OUT"; exit 1; }
+          tar -C "src/$OUT" -cf built.tar .
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: built
+          path: built.tar
+          retention-days: 3
+          if-no-files-found: error
+
+  check:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the builder
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: builder
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: built
+      - name: Check the built files (nothing here runs them)
+        env:
+          SOURCE: ${{ inputs.source }}
+          REF: ${{ inputs.ref }}
+          SHELF: ${{ inputs.shelf }}
+        run: python3 -I builder/builder/check.py built.tar checked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checked
+          path: checked
+          retention-days: 3
+          if-no-files-found: error
+
+  crawl:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out the builder
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: builder
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: checked
+          path: checked
+      - name: Install the crawler
+        working-directory: builder/builder
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npx playwright install --with-deps chromium
+      - name: Open every story in the Lab's sandbox
+        run: node builder/builder/crawl.mjs checked crawl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crawl
+          path: crawl
+          retention-days: 3
+          if-no-files-found: error

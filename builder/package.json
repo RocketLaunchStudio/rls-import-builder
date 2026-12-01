@@ -1,0 +1,9 @@
+{
+  "name": "rls-import-builder-crawl",
+  "private": true,
+  "type": "module",
+  "description": "The crawl job's one dependency, pinned.",
+  "dependencies": {
+    "playwright": "1.64.1"
+  }
+}
